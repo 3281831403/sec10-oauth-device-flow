@@ -72,7 +72,7 @@ def _reject(result, stage, reason):
 
 def client_profile(kind=DEFAULT_KIND):
     """Report the poll interval and lifetime a client kind is given."""
-    entry = PROFILES[DEFAULT_KIND]
+    entry = _profile(kind)
     return {
         "kind": kind,
         "interval": entry["interval"],
@@ -82,9 +82,14 @@ def client_profile(kind=DEFAULT_KIND):
 
 
 def normalize_code(text):
-    """Write a user code in its canonical upper case grouped form."""
-    raw = str(text).replace("-", "").replace(" ", "")
-    if not 1 <= len(raw) <= CODE_LEN + 2:
+    """Write a user code in its canonical upper case grouped form.
+
+    Lower case letters, spaces and hyphens in the input are normalized away;
+    anything that is not eight letters of the alphabet, or not on it, is a
+    malformed code.
+    """
+    raw = str(text).replace("-", "").replace(" ", "").upper()
+    if len(raw) != CODE_LEN or any(char not in ALPHABET for char in raw):
         raise ValueError(ERROR)
     return raw[:GROUP] + "-" + raw[GROUP:]
 
@@ -103,7 +108,7 @@ def issue(client_id, user_code, kind=DEFAULT_KIND, now=0):
         "kind": kind,
         "interval": entry["interval"],
         "issued": now,
-        "expires": now + entry["interval"],
+        "expires": now + entry["expires_in"],
         "state": "pending",
         "last_poll": None,
     }
@@ -122,7 +127,11 @@ def approve(grant, user_code, now):
 
 
 def poll(grant, device_code, now):
-    """Answer one poll, respecting expiry, device code, interval and state."""
+    """Answer one poll, respecting expiry, device code, interval and state.
+
+    The order is fixed: expiry first, then the device code, then the polling
+    interval, and only then the grant state.
+    """
     now = int(now)
     verdict = {
         "status": "authorization_pending",
@@ -130,28 +139,37 @@ def poll(grant, device_code, now):
         "interval": int(grant["interval"]),
         "last_poll": grant.get("last_poll"),
     }
-    if grant["state"] == "redeemed":
-        verdict["status"] = "invalid_grant"
-        return verdict
-    if now > grant["expires"]:
+    # 1. Expiry: reaching the lifetime ends the grant whatever its state is.
+    if now >= grant["expires"]:
         verdict["status"] = "expired_token"
         verdict["grant"] = dict(grant, state="expired")
         return verdict
-    if str(device_code).lower() != grant["device_code"].lower():
+    # 2. Device code: byte for byte, case sensitive, changes nothing on miss.
+    if device_code != grant["device_code"]:
         verdict["status"] = "invalid_grant"
         return verdict
-    if grant["state"] == "denied":
-        verdict["status"] = "access_denied"
-        return verdict
+    # 3. Interval: a poll short of one full interval asks for a slow down and
+    #    grows the interval by five seconds without moving the last poll stamp.
     last = grant.get("last_poll")
-    if last is not None and now - last <= grant["interval"]:
+    if last is not None and now - last < grant["interval"]:
         grown = int(grant["interval"]) + SLOW_STEP
         verdict["status"] = "slow_down"
+        verdict["interval"] = grown
+        verdict["grant"] = dict(grant, interval=grown)
         return verdict
+    # Exactly one interval after the last poll is on time and stamps the grant.
     verdict["last_poll"] = now
     verdict["grant"] = dict(grant, last_poll=now)
-    if grant["state"] == "approved":
+    # 4. State.
+    state = grant["state"]
+    if state == "approved":
         verdict["status"] = "ready"
+    elif state == "denied":
+        verdict["status"] = "access_denied"
+    elif state == "redeemed":
+        verdict["status"] = "invalid_grant"
+    else:
+        verdict["status"] = "authorization_pending"
     return verdict
 
 
@@ -172,7 +190,7 @@ def redeem(grant, now):
         "kind": grant["kind"],
         "client_id": grant["client_id"],
     }
-    out["grant"] = dict(grant, redeemed=now)
+    out["grant"] = dict(grant, state="redeemed", redeemed=now)
     return out
 
 
